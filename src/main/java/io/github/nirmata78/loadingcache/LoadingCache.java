@@ -1,6 +1,5 @@
 package io.github.nirmata78.loadingcache;
 
-
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
@@ -15,15 +14,12 @@ import java.util.function.LongSupplier;
  */
 public class LoadingCache<K, V> {
 
-    // STEP 1a: the entry must be able to say "still loading" (no finish time yet) and, later,
-    // "finished at T". A record cannot change after it is built, so make this a small class with a
-    // volatile field that is filled in when the load ends.
-    private class CacheEntry<E> {
+    private static class CacheEntry<E> {
 
         private final CompletableFuture<E> value;
         private volatile Long finishedAt;  // null means still running
 
-        public CacheEntry(CompletableFuture<E> value, Long createdAt) {
+        CacheEntry(CompletableFuture<E> value) {
             this.value = value;
         }
 
@@ -32,10 +28,12 @@ public class LoadingCache<K, V> {
         }
 
         boolean isOlderThan(long age, long now) {
-            // a running download is never old
+            // a running load is never old
             return finishedAt != null && (now - finishedAt) >= age;
         }
-    };
+    }
+
+    ;
 
     private final AsyncLoadingFunction<K, V> loader;
     private final long ttlNanos;
@@ -63,42 +61,55 @@ public class LoadingCache<K, V> {
      */
     public CompletableFuture<V> get(K key) {
 
+        // drop all expired entries, including those nobody asks for again
+        final long sweepTime = now();
+        cache.values().removeIf(entry -> entry.isOlderThan(ttlNanos, sweepTime));
+
         // empty promise, nothing loading yet
-        final CacheEntry<V> mine = new CacheEntry<>(new CompletableFuture<V>(), now());
+        final CacheEntry<V> mine = new CacheEntry<>(new CompletableFuture<V>());
         final CacheEntry<V> winner = cache.compute(key, (k, oldValue) -> {
 
-                // keep oldValue if it is still loading, OR finished less than one TTL ago.
-                if (oldValue != null && !oldValue.isOlderThan(ttlNanos, now())) {
-                    return oldValue;
-                }
-                else {
-                    return mine;
-                }
-            });
+            // keep oldValue if it is still loading, OR finished less than one TTL ago
+            if (oldValue != null && !oldValue.isOlderThan(ttlNanos, now())) {
+                return oldValue;
+            } else {
+                return mine;
+            }
+        });
 
         // only one thread per reservation gets here
         if (winner == mine) {
-            loader.load(key).whenComplete((v, throwable) -> {
+            CompletableFuture<V> source;
+            try {
+                source = Objects.requireNonNull(loader.load(key), "loader returned null");
+            }
+            catch (Exception e) {   // catching Throwable is usually frowned upon
+                source = CompletableFuture.failedFuture(e);
+            }
+
+            source.whenComplete((v, throwable) -> {
                 mine.markFinished(now());
                 if (throwable == null) {
                     mine.value.complete(v);
-                }
-                else {
+                } else {
                     cache.remove(key, mine);
                     mine.value.completeExceptionally(throwable);
                 }
             });
         }
 
-        return winner.value;
+        // a copy, so a caller can't cancel or complete the shared future
+        return winner.value.copy();
     }
 
-    /** Number of entries currently held, including loads in progress. Only the stretch tests use it. */
+    /**
+     * Number of entries currently held, including loads in progress. Only the stretch tests use it.
+     */
     int size() {
         return cache.size();
     }
 
-    private Long now() {
+    private long now() {
         return this.nanoClock.getAsLong();
     }
 }
