@@ -1,8 +1,10 @@
 package io.github.nirmata78.loadingcache;
 
 import java.time.Duration;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
 /**
@@ -12,9 +14,31 @@ import java.util.function.LongSupplier;
  */
 public class LoadingCache<K, V> {
 
+    private static class CacheEntry<E> {
+
+        private final CompletableFuture<E> value;
+        private volatile Long finishedAt;  // null means still running
+
+        CacheEntry(CompletableFuture<E> value) {
+            this.value = value;
+        }
+
+        void markFinished(long now) {
+            this.finishedAt = now;
+        }
+
+        boolean isOlderThan(long age, long now) {
+            // a running load is never old
+            return finishedAt != null && (now - finishedAt) >= age;
+        }
+    }
+
+    ;
+
     private final AsyncLoadingFunction<K, V> loader;
     private final long ttlNanos;
     private final LongSupplier nanoClock;
+    private final Map<K, CacheEntry<V>> cache;
 
     public LoadingCache(AsyncLoadingFunction<K, V> loader, Duration ttl) {
         this(loader, ttl, System::nanoTime);
@@ -28,6 +52,7 @@ public class LoadingCache<K, V> {
         this.loader = Objects.requireNonNull(loader, "loader");
         this.ttlNanos = ttl.toNanos();
         this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+        cache = new ConcurrentHashMap<>();
     }
 
     /**
@@ -35,11 +60,56 @@ public class LoadingCache<K, V> {
      * and no load already in progress. Never waits for a load to finish.
      */
     public CompletableFuture<V> get(K key) {
-        throw new UnsupportedOperationException("TODO: implement me");
+
+        // drop all expired entries, including those nobody asks for again
+        final long sweepTime = now();
+        cache.values().removeIf(entry -> entry.isOlderThan(ttlNanos, sweepTime));
+
+        // empty promise, nothing loading yet
+        final CacheEntry<V> mine = new CacheEntry<>(new CompletableFuture<V>());
+        final CacheEntry<V> winner = cache.compute(key, (k, oldValue) -> {
+
+            // keep oldValue if it is still loading, OR finished less than one TTL ago
+            if (oldValue != null && !oldValue.isOlderThan(ttlNanos, now())) {
+                return oldValue;
+            } else {
+                return mine;
+            }
+        });
+
+        // only one thread per reservation gets here
+        if (winner == mine) {
+            CompletableFuture<V> source;
+            try {
+                source = Objects.requireNonNull(loader.load(key), "loader returned null");
+            }
+            catch (Exception e) {   // catching Throwable is usually frowned upon
+                source = CompletableFuture.failedFuture(e);
+            }
+
+            source.whenComplete((v, throwable) -> {
+                mine.markFinished(now());
+                if (throwable == null) {
+                    mine.value.complete(v);
+                } else {
+                    cache.remove(key, mine);
+                    mine.value.completeExceptionally(throwable);
+                }
+            });
+        }
+
+        // a copy, so a caller can't cancel or complete the shared future
+        return winner.value.copy();
     }
 
-    /** Number of entries currently held, including loads in progress. Only the stretch tests use it. */
+    /**
+     * Number of entries currently held, including loads in progress. Only the stretch tests use it.
+     */
     int size() {
-        throw new UnsupportedOperationException("TODO (stretch): implement me");
+        return cache.size();
+    }
+
+    private long now() {
+        return this.nanoClock.getAsLong();
     }
 }
