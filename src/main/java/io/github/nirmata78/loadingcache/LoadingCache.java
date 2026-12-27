@@ -3,8 +3,10 @@ package io.github.nirmata78.loadingcache;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.LongSupplier;
 
 /**
@@ -14,12 +16,14 @@ import java.util.function.LongSupplier;
  */
 public class LoadingCache<K, V> {
 
-    private static class CacheEntry<E> {
+    private static class CacheEntry<K, E> {
 
+        private final K key;
         private final CompletableFuture<E> value;
         private volatile Long finishedAt;  // null means still running
 
-        CacheEntry(CompletableFuture<E> value) {
+        CacheEntry(K key, CompletableFuture<E> value) {
+            this.key = key;
             this.value = value;
         }
 
@@ -36,7 +40,10 @@ public class LoadingCache<K, V> {
     private final AsyncLoadingFunction<K, V> loader;
     private final long ttlNanos;
     private final LongSupplier nanoClock;
-    private final Map<K, CacheEntry<V>> cache;
+    private final Map<K, CacheEntry<K, V>> cache;
+
+    /** Loaded entries, oldest first. Every entry has the same TTL, so this is also expiry order. */
+    private final Queue<CacheEntry<K, V>> loadedInOrder = new ConcurrentLinkedQueue<>();
 
     public LoadingCache(AsyncLoadingFunction<K, V> loader, Duration ttl) {
         this(loader, ttl, System::nanoTime);
@@ -63,22 +70,24 @@ public class LoadingCache<K, V> {
      * <p>Each caller gets its own future, and cancelling it does not stop the load. Callbacks added
      * with non-async methods such as {@code thenApply} may run one after another on the thread that
      * finishes the load, so use the {@code Async} variants for anything slow or blocking.
+     *
+     * <p>The cache sets no time limit on a load, and a load in progress never expires. The loader
+     * must therefore bring its own timeout: if its future never completes, the key stays blocked
+     * and every later caller waits for it.
      */
     public CompletableFuture<V> get(K key) {
 
-        // drop all expired entries, including those nobody asks for again
-        final long sweepTime = now();
-        cache.values().removeIf(entry -> entry.isOlderThan(ttlNanos, sweepTime));
+        evictExpired();
 
         // a hit only needs a read, and ConcurrentHashMap.get takes no lock
-        final CacheEntry<V> current = cache.get(key);
+        final CacheEntry<K, V> current = cache.get(key);
         if (current != null && !current.isOlderThan(ttlNanos, now())) {
             return current.value.copy();
         }
 
         // empty promise, nothing loading yet
-        final CacheEntry<V> mine = new CacheEntry<>(new CompletableFuture<V>());
-        final CacheEntry<V> winner = cache.compute(key, (k, oldValue) -> {
+        final CacheEntry<K, V> mine = new CacheEntry<>(key, new CompletableFuture<V>());
+        final CacheEntry<K, V> winner = cache.compute(key, (k, oldValue) -> {
 
             // keep oldValue if it is still loading, OR finished less than one TTL ago
             if (oldValue != null && !oldValue.isOlderThan(ttlNanos, now())) {
@@ -94,13 +103,14 @@ public class LoadingCache<K, V> {
             try {
                 source = Objects.requireNonNull(loader.load(key), "loader returned null");
             }
-            catch (Exception e) {   // catching Throwable is usually frowned upon
-                source = CompletableFuture.failedFuture(e);
+            catch (Throwable t) {   // an Error must free the key too, or callers wait forever
+                source = CompletableFuture.failedFuture(t);
             }
 
             source.whenComplete((v, throwable) -> {
                 mine.markFinished(now());
                 if (throwable == null) {
+                    loadedInOrder.add(mine);
                     mine.value.complete(v);
                 } else {
                     cache.remove(key, mine);
@@ -111,6 +121,20 @@ public class LoadingCache<K, V> {
 
         // a copy, so a caller can't cancel or complete the shared future
         return winner.value.copy();
+    }
+
+    /**
+     * Drops expired entries, including those nobody asks for again. Looks only as far as the first
+     * entry that is still fresh.
+     */
+    private void evictExpired() {
+        final long now = now();
+        CacheEntry<K, V> oldest;
+        while ((oldest = loadedInOrder.peek()) != null && oldest.isOlderThan(ttlNanos, now)) {
+            if (loadedInOrder.remove(oldest)) {  // false if another thread got here first
+                cache.remove(oldest.key, oldest);  // no-op if the key was reloaded meanwhile
+            }
+        }
     }
 
     /**
