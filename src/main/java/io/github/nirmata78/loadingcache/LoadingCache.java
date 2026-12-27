@@ -33,8 +33,6 @@ public class LoadingCache<K, V> {
         }
     }
 
-    ;
-
     private final AsyncLoadingFunction<K, V> loader;
     private final long ttlNanos;
     private final LongSupplier nanoClock;
@@ -71,6 +69,12 @@ public class LoadingCache<K, V> {
         // drop all expired entries, including those nobody asks for again
         final long sweepTime = now();
         cache.values().removeIf(entry -> entry.isOlderThan(ttlNanos, sweepTime));
+
+        // a hit only needs a read, and ConcurrentHashMap.get takes no lock
+        final CacheEntry<V> current = cache.get(key);
+        if (current != null && !current.isOlderThan(ttlNanos, now())) {
+            return current.value.copy();
+        }
 
         // empty promise, nothing loading yet
         final CacheEntry<V> mine = new CacheEntry<>(new CompletableFuture<V>());
