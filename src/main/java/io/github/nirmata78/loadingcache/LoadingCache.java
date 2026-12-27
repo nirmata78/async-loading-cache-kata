@@ -58,6 +58,13 @@ public class LoadingCache<K, V> {
     /**
      * Returns a future for the value of {@code key}, starting a load only if there is no fresh value
      * and no load already in progress. Never waits for a load to finish.
+     *
+     * <p>The loader runs on the calling thread, so it must return its future quickly. If the load
+     * fails, every caller waiting for it sees the error and the next call loads again.
+     *
+     * <p>Each caller gets its own future, and cancelling it does not stop the load. Callbacks added
+     * with non-async methods such as {@code thenApply} may run one after another on the thread that
+     * finishes the load, so use the {@code Async} variants for anything slow or blocking.
      */
     public CompletableFuture<V> get(K key) {
 
